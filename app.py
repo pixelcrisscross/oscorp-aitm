@@ -322,15 +322,21 @@ def main():
                 was_finger_up = False
 
             elif gesture.fist and not gesture_locked:
+                # ── FIST → Translate ──────────────────────────────────────────
                 mode = "TRANSLATE"
                 if st.session_state.word_buffer:
                     gesture_locked = True
+                    st.toast(f"⏳ Sending '{', '.join(st.session_state.word_buffer)}' to Groq...", icon="🤖")
+                    
+                    # Call Groq
                     sentences = llm.generate_sentences(st.session_state.word_buffer, language)
+                    
                     st.session_state.last_sentences = sentences
                     st.session_state.word_buffer    = []
                     st.session_state.session_log.append(
                         (time.time(), f"Translated → {language}: {sentences[0] if sentences else ''}")
                     )
+                    st.toast("✅ Sentences generated!", icon="✨")
 
             elif not gesture.fist:
                 gesture_locked = False
