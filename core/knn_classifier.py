@@ -1,60 +1,78 @@
-"""
-core/knn_classifier.py
-Few-Shot KNN lip classifier.
-
-Improvements over the original single-sample dict approach:
-- Stores N samples per word (configurable) → better generalisation
-- Returns confidence score (1 / normalized_distance)
-- Adaptive distance threshold (scales with feature magnitudes)
-- Serialize / deserialize to JSON for session persistence
-"""
 import math
 import json
 from typing import Optional, Dict, List, Tuple
 from dataclasses import dataclass, field
 
-
 @dataclass
 class KNNMemory:
-    """In-memory KNN store. Each word maps to a list of (vert, horiz) samples."""
     data: Dict[str, List[Tuple[float, float]]] = field(default_factory=dict)
-    max_samples_per_word: int = 5        # Keep rolling window of N samples
-    distance_threshold: float = 20.0     # Max Euclidean dist to accept a prediction
+    max_samples_per_word: int = 5
+    distance_threshold: float = 20.0
 
+    def fetch_from_cloud(self, db):
+        """Pull the global gesture memory from Firestore on startup."""
+        if not db:
+            return
+        try:
+            docs = db.collection("knn_memory").stream()
+            self.data.clear()
+            for doc in docs:
+                word = doc.id
+                samples = doc.to_dict().get("samples", [])
+                
+                # Convert list of dicts back to list of tuples for the local app
+                parsed_samples = []
+                for s in samples:
+                    if isinstance(s, dict) and "v" in s and "h" in s:
+                        parsed_samples.append((s["v"], s["h"]))
+                    # Fallback just in case old data format is somehow present
+                    elif isinstance(s, (list, tuple)) and len(s) >= 2:
+                        parsed_samples.append((s[0], s[1]))
+                        
+                if parsed_samples:
+                    self.data[word] = parsed_samples
+        except Exception as e:
+            print(f"Error fetching from cloud: {e}")
 
-    # ── Training ──────────────────────────────────────────────────────────────
-
-    def train(self, word: str, vert: float, horiz: float):
-        """Add a new sample for `word`. Old samples roll off when over capacity."""
+    def train(self, word: str, vert: float, horiz: float, db=None):
         word = word.strip().lower()
         if not word:
             return
+        
         samples = self.data.setdefault(word, [])
         samples.append((vert, horiz))
-        # Keep only the most recent max_samples_per_word
         if len(samples) > self.max_samples_per_word:
             self.data[word] = samples[-self.max_samples_per_word:]
+            
+        if db:
+            # Firestore fix: Convert list of tuples to list of dicts
+            cloud_format = [{"v": s[0], "h": s[1]} for s in self.data[word]]
+            db.collection("knn_memory").document(word).set({
+                "samples": cloud_format
+            })
 
-    def retrain(self, word: str, vert: float, horiz: float):
-        """Overwrite all samples for `word` with a single new one."""
+    def retrain(self, word: str, vert: float, horiz: float, db=None):
         word = word.strip().lower()
         self.data[word] = [(vert, horiz)]
+        if db:
+            cloud_format = [{"v": vert, "h": horiz}]
+            db.collection("knn_memory").document(word).set({
+                "samples": cloud_format
+            })
 
-    def forget(self, word: str):
-        """Remove a word from memory."""
-        self.data.pop(word.strip().lower(), None)
+    def forget(self, word: str, db=None):
+        word = word.strip().lower()
+        self.data.pop(word, None)
+        if db:
+            db.collection("knn_memory").document(word).delete()
 
-    def clear(self):
+    def clear(self, db=None):
+        if db:
+            for word in list(self.data.keys()):
+                db.collection("knn_memory").document(word).delete()
         self.data.clear()
 
-
-    # ── Inference ─────────────────────────────────────────────────────────────
-
     def predict(self, vert: float, horiz: float) -> Tuple[Optional[str], float]:
-        """
-        Return (predicted_word, confidence) or (None, 0.0) if no match.
-        Confidence ∈ [0, 1]: 1 = perfect match, 0 = too far.
-        """
         if not self.data:
             return None, 0.0
 
@@ -62,7 +80,6 @@ class KNNMemory:
         best_dist = float('inf')
 
         for word, samples in self.data.items():
-            # Use centroid of stored samples for this word
             avg_v = sum(s[0] for s in samples) / len(samples)
             avg_h = sum(s[1] for s in samples) / len(samples)
             dist = math.hypot(vert - avg_v, horiz - avg_h)
@@ -74,12 +91,8 @@ class KNNMemory:
         if best_dist > self.distance_threshold:
             return None, 0.0
 
-        # Confidence: 1.0 at dist=0, 0.0 at dist=threshold
         confidence = max(0.0, 1.0 - best_dist / self.distance_threshold)
         return best_word, round(confidence, 3)
-
-
-    # ── Persistence ───────────────────────────────────────────────────────────
 
     def to_json(self) -> str:
         return json.dumps({
@@ -98,9 +111,6 @@ class KNNMemory:
         mem.data = {w: [tuple(s) for s in samples]
                     for w, samples in obj.get("data", {}).items()}
         return mem
-
-
-    # ── Stats ─────────────────────────────────────────────────────────────────
 
     def stats(self) -> dict:
         return {

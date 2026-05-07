@@ -1,12 +1,3 @@
-"""
-app.py — Silent Speech & Gesture AI  |  HACKHIVE-2k26
-═══════════════════════════════════════════════════════
-State machine:  IDLE → LISTEN (☝️) → predict → IDLE
-                          └──── TRAIN mode ─────┘
-                IDLE → TRANSLATE (✊) → Gemini → IDLE
-
-Run:  streamlit run app.py
-"""
 import cv2
 import time
 import json
@@ -14,7 +5,6 @@ import streamlit as st
 import numpy as np
 from pathlib import Path
 
-# ── Page config (must be first Streamlit call) ────────────────────────────────
 st.set_page_config(
     page_title="Silent Speech AI | HACKHIVE-2k26",
     page_icon="🤫",
@@ -29,47 +19,51 @@ from utils.ui_utils import (
 )
 from core.vision_tracker import VisionTracker, open_camera, GestureState
 from core.knn_classifier import KNNMemory
-from core.llm_assistant   import LLMAssistant, LANGUAGES
+from core.llm_assistant import LLMAssistant, LANGUAGES
+from core.cloud_db import get_db
 
 apply_accessibility_css()
-
-
-# ── Session state bootstrap ───────────────────────────────────────────────────
-def _init_session():
-    defaults = {
-        "knn":              KNNMemory(),
-        "word_buffer":      [],          # Words captured this session
-        "last_sentences":   [],          # Last Gemini suggestions
-        "last_confidence":  0.0,
-        "last_word":        "",
-        "total_words":      0,
-        "total_predictions":0,
-        "camera_idx":       None,        # Auto-discovered
-        "train_mode":       False,
-        "pending_word":     "",
-        "last_gesture":     "READY",
-        "session_log":      [],          # (timestamp, event) pairs
-        "camera_cap":       None,
-    }
-    for k, v in defaults.items():
-        if k not in st.session_state:
-            st.session_state[k] = v
-
-_init_session()
-
 
 # ── Cached singletons ─────────────────────────────────────────────────────────
 @st.cache_resource(show_spinner="🧠 Initialising MediaPipe…")
 def load_tracker():
     return VisionTracker()
 
-@st.cache_resource(show_spinner="🌐 Connecting to Gemini…")
+@st.cache_resource(show_spinner="🌐 Connecting to Groq…")
 def load_llm():
     return LLMAssistant()
 
 tracker = load_tracker()
 llm     = load_llm()
+db      = get_db()
 
+# ── Session state bootstrap ───────────────────────────────────────────────────
+def _init_session():
+    defaults = {
+        "word_buffer":      [],          
+        "last_sentences":   [],          
+        "last_confidence":  0.0,
+        "last_word":        "",
+        "total_words":      0,
+        "total_predictions":0,
+        "camera_idx":       None,        
+        "train_mode":       False,
+        "pending_word":     "",
+        "last_gesture":     "READY",
+        "session_log":      [],          
+        "camera_cap":       None,
+    }
+    
+    if "knn" not in st.session_state:
+        st.session_state.knn = KNNMemory()
+        if db:
+            st.session_state.knn.fetch_from_cloud(db)
+            
+    for k, v in defaults.items():
+        if k not in st.session_state:
+            st.session_state[k] = v
+
+_init_session()
 
 # ── Sidebar ───────────────────────────────────────────────────────────────────
 def sidebar():
@@ -96,7 +90,7 @@ def sidebar():
             st.warning("Type a word first.")
 
         if retrain_btn and new_word:
-            st.session_state.knn.forget(new_word)
+            st.session_state.knn.forget(new_word, db=db)
             st.session_state.train_mode   = True
             st.session_state.pending_word = new_word
             st.info(f"Re-training **{new_word}**…")
@@ -145,7 +139,7 @@ def sidebar():
 
         col1, col2 = st.columns(2)
         if col1.button("🗑️ Clear", use_container_width=True):
-            st.session_state.knn.clear()
+            st.session_state.knn.clear(db=db)
             st.session_state.word_buffer = []
             st.rerun()
 
@@ -160,16 +154,21 @@ def sidebar():
         uploaded = st.file_uploader("Import memory", type="json", label_visibility="collapsed")
         if uploaded:
             try:
-                st.session_state.knn = KNNMemory.from_json(uploaded.read().decode())
-                st.success("Memory imported!")
+                imported_knn = KNNMemory.from_json(uploaded.read().decode())
+                # Sync imported data to cloud
+                for w, samples in imported_knn.data.items():
+                    for s in samples:
+                        st.session_state.knn.train(w, s[0], s[1], db=db)
+                st.success("Memory imported and synced!")
                 st.rerun()
             except Exception as e:
                 st.error(f"Import error: {e}")
 
         st.divider()
-        # LLM status
-        llm_status = "🟢 Online (Gemini)" if llm.is_online else "🟡 Offline (fallback)"
+        llm_status = "🟢 Online (Groq)" if llm.is_online else "🟡 Offline (fallback)"
         st.caption(llm_status)
+        db_status = "🟢 Cloud Synced" if db else "🟡 Local Mode (No DB)"
+        st.caption(db_status)
 
     return language, camera_idx
 
@@ -180,7 +179,6 @@ def main():
 
     language, camera_idx = sidebar()
 
-    # ── Columns: camera | output ──────────────────────────────────────────────
     cam_col, out_col = st.columns([1.3, 1], gap="large")
 
     with cam_col:
@@ -188,13 +186,12 @@ def main():
         gesture_ph = st.empty()
         video_ph   = st.empty()
 
-        # Gesture guide
         st.markdown("""
         <div style='background:#0D1117;border:1px solid #1E2533;border-radius:10px;padding:12px 16px;margin-top:8px;'>
             <div style='font-size:0.78rem;color:#546E7A;font-weight:700;letter-spacing:.1em;text-transform:uppercase;margin-bottom:6px;'>Gesture Guide</div>
             <table style='width:100%;font-size:0.88rem;'>
             <tr><td>☝️</td><td style='color:#A5D6A7;'>Index finger</td><td style='color:#546E7A;'>Listen / Train</td></tr>
-            <tr><td>✊</td><td style='color:#E1BEE7;'>Fist</td><td style='color:#546E7A;'>Send to Gemini</td></tr>
+            <tr><td>✊</td><td style='color:#E1BEE7;'>Fist</td><td style='color:#546E7A;'>Send to Groq</td></tr>
             <tr><td>👊</td><td style='color:#FFCDD2;'>No hand</td><td style='color:#546E7A;'>System idle</td></tr>
             </table>
         </div>
@@ -204,7 +201,7 @@ def main():
         st.markdown('<div class="sec-header">💬 Recognised Words</div>', unsafe_allow_html=True)
         words_ph = st.empty()
 
-        st.markdown('<div class="sec-header">🤖 Gemini Sentence Completion</div>', unsafe_allow_html=True)
+        st.markdown('<div class="sec-header">🤖 Groq Sentence Completion</div>', unsafe_allow_html=True)
         suggestions_ph = st.empty()
 
         st.markdown('<div class="sec-header">📊 Session Stats</div>', unsafe_allow_html=True)
@@ -213,7 +210,6 @@ def main():
         conf_ph  = st.empty()
         status_ph = st.empty()
 
-        # Buffer controls
         buf_c1, buf_c2 = st.columns(2)
         if buf_c1.button("🗑️ Clear words", use_container_width=True):
             st.session_state.word_buffer = []
@@ -228,7 +224,6 @@ def main():
                 st.session_state.word_buffer = []
                 st.rerun()
 
-    # ── Camera toggle ─────────────────────────────────────────────────────────
     start = st.sidebar.checkbox("🟢 Start Camera", value=True, key="cam_on")
 
     if not start:
@@ -242,7 +237,6 @@ def main():
         _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph)
         return
 
-    # ── Camera loop ───────────────────────────────────────────────────────────
     cap = st.session_state.camera_cap
     if cap is None or not cap.isOpened():
         cap = open_camera(camera_idx if camera_idx != 0 else None)
@@ -256,11 +250,10 @@ def main():
         )
         return
 
-    # State variables (local to this run — Streamlit re-runs loop each frame)
     was_finger_up  = False
     max_vert       = 0.0
     max_horiz      = 0.0
-    gesture_locked = False   # Prevent multiple Gemini calls per fist hold
+    gesture_locked = False   
     frame_count    = 0
 
     try:
@@ -279,38 +272,34 @@ def main():
             rgb   = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
             h, w  = frame.shape[:2]
 
-            # ── Detection ────────────────────────────────────────────────────
             face_result, hand_result = tracker.process_frame(rgb)
             lip    = tracker.extract_lip_features(face_result, w, h)
             gesture = tracker.get_gesture(hand_result)
 
-            # ── State machine ─────────────────────────────────────────────────
             mode        = "READY"
-            overlay_col = (80, 80, 80)   # BGR grey = idle
+            overlay_col = (80, 80, 80)   
 
             if gesture.finger_up:
-                # ── LISTEN / TRAIN ────────────────────────────────────────────
                 is_train = st.session_state.train_mode and bool(st.session_state.pending_word)
                 mode     = "TRAINING" if is_train else "LISTEN"
-                overlay_col = (0, 140, 255) if is_train else (0, 230, 120)  # orange / green
+                overlay_col = (0, 140, 255) if is_train else (0, 230, 120)
 
                 if lip.valid:
                     max_vert  = max(max_vert,  lip.vert)
                     max_horiz = max(max_horiz, lip.horiz)
 
                 was_finger_up = True
-                gesture_locked = False   # Reset fist lock
+                gesture_locked = False   
 
             elif was_finger_up and not gesture.finger_up:
-                # ── Finger just LOWERED → commit ──────────────────────────────
-                if max_vert > 5.0:       # Sanity: user actually mouthed something
+                if max_vert > 5.0:       
                     feats = (max_vert, max_horiz)
 
                     if st.session_state.train_mode and st.session_state.pending_word:
                         word = st.session_state.pending_word
-                        st.session_state.knn.train(word, *feats)
+                        st.session_state.knn.train(word, *feats, db=db)
                         st.session_state.session_log.append(
-                            (time.time(), f"Trained: {word} V={max_vert:.1f} H={max_horiz:.1f}")
+                            (time.time(), f"Trained (Cloud): {word} V={max_vert:.1f} H={max_horiz:.1f}")
                         )
                         st.session_state.train_mode = False
 
@@ -333,7 +322,6 @@ def main():
                 was_finger_up = False
 
             elif gesture.fist and not gesture_locked:
-                # ── FIST → Translate ──────────────────────────────────────────
                 mode = "TRANSLATE"
                 if st.session_state.word_buffer:
                     gesture_locked = True
@@ -347,7 +335,6 @@ def main():
             elif not gesture.fist:
                 gesture_locked = False
 
-            # ── Draw overlay ──────────────────────────────────────────────────
             mode_labels = {
                 "READY":    "IDLE — raise finger to speak",
                 "LISTEN":   "☝  LISTENING…",
@@ -360,7 +347,6 @@ def main():
                 color=overlay_col,
             )
 
-            # Lip openness bar (top-right corner)
             if lip.valid and gesture.finger_up:
                 bar_w = int(min(1.0, max_vert / 60) * 100)
                 cv2.rectangle(annotated, (w-110, 10), (w-10, 28), (30,30,30), -1)
@@ -368,7 +354,6 @@ def main():
                 cv2.putText(annotated, "OPEN", (w-110, 42),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, overlay_col, 1, cv2.LINE_AA)
 
-            # ── Update UI ─────────────────────────────────────────────────────
             gesture_ph.markdown(render_gesture_badge(mode), unsafe_allow_html=True)
             video_ph.image(annotated, channels="BGR", width="stretch")
             _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph)
@@ -380,7 +365,6 @@ def main():
 
 
 def _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph):
-    """Refresh the right-column widgets from session state."""
     words_ph.markdown(
         render_word_strip(st.session_state.word_buffer),
         unsafe_allow_html=True
@@ -390,7 +374,6 @@ def _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph):
         unsafe_allow_html=True
     )
 
-    # Stats
     w = st.session_state.total_words
     p = st.session_state.total_predictions
     acc = (w / p * 100) if p else 0
@@ -415,7 +398,6 @@ def _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph):
     </div>
     """, unsafe_allow_html=True)
 
-    # Confidence
     if st.session_state.last_word:
         c = st.session_state.last_confidence
         color = "#69F0AE" if c > 0.7 else "#FFD740" if c > 0.4 else "#FF5252"
@@ -426,7 +408,6 @@ def _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph):
             unsafe_allow_html=True
         )
 
-    # Status line
     mem = st.session_state.knn.stats()["words"]
     if mem == 0:
         status_ph.markdown(

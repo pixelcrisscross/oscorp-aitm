@@ -5,3 +5,4 @@ numpy>=1.26.0
 google-generativeai>=0.7.0
 python-dotenv>=1.0.0
 Pillow>=10.3.0
+firebase-admin==6.4.0
