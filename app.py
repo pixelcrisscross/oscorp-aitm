@@ -6,7 +6,7 @@ import numpy as np
 from pathlib import Path
 
 st.set_page_config(
-    page_title="Silent Speech AI | HACKHIVE-2k26",
+    page_title="Silent Speech AI | Advanced Edition",
     page_icon="🤫",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -41,6 +41,7 @@ db      = get_db()
 def _init_session():
     defaults = {
         "word_buffer":      [],          
+        "candidate_buffer": [],          # Stores Top-K options for Groq
         "last_sentences":   [],          
         "last_confidence":  0.0,
         "last_word":        "",
@@ -110,28 +111,20 @@ def sidebar():
             help="Change if you get 'Camera index out of range' on Linux"
         )
         threshold = st.slider(
-            "Match sensitivity",
-            min_value=5.0, max_value=50.0,
+            "Match sensitivity (11D)",
+            min_value=0.1, max_value=2.0,
             value=float(st.session_state.knn.distance_threshold),
-            step=1.0,
+            step=0.1,
             help="Lower = stricter match required"
         )
         st.session_state.knn.distance_threshold = threshold
-
-        max_samples = st.slider(
-            "Samples per word", 1, 10,
-            value=st.session_state.knn.max_samples_per_word,
-            help="More samples = more robust, but you must train word N times"
-        )
-        st.session_state.knn.max_samples_per_word = max_samples
 
         st.divider()
 
         st.markdown('<div class="sec-header">📚 AI Memory Bank</div>', unsafe_allow_html=True)
         stats = st.session_state.knn.stats()
         st.metric("Words learned", stats["words"], delta=None)
-        st.metric("Total samples", stats["total_samples"], delta=None)
-
+        
         st.markdown(
             render_memory_chips(st.session_state.knn.data),
             unsafe_allow_html=True
@@ -141,33 +134,21 @@ def sidebar():
         if col1.button("🗑️ Clear", use_container_width=True):
             st.session_state.knn.clear(db=db)
             st.session_state.word_buffer = []
+            st.session_state.candidate_buffer = []
             st.rerun()
 
         if col2.button("💾 Export", use_container_width=True):
             st.download_button(
                 label="⬇ Download",
                 data=st.session_state.knn.to_json(),
-                file_name="knn_memory.json",
+                file_name="knn_memory_11d.json",
                 mime="application/json",
             )
-
-        uploaded = st.file_uploader("Import memory", type="json", label_visibility="collapsed")
-        if uploaded:
-            try:
-                imported_knn = KNNMemory.from_json(uploaded.read().decode())
-                # Sync imported data to cloud
-                for w, samples in imported_knn.data.items():
-                    for s in samples:
-                        st.session_state.knn.train(w, s[0], s[1], db=db)
-                st.success("Memory imported and synced!")
-                st.rerun()
-            except Exception as e:
-                st.error(f"Import error: {e}")
 
         st.divider()
         llm_status = "🟢 Online (Groq)" if llm.is_online else "🟡 Offline (fallback)"
         st.caption(llm_status)
-        db_status = "🟢 Cloud Synced" if db else "🟡 Local Mode (No DB)"
+        db_status = "🟢 Cloud Synced (11D)" if db else "🟡 Local Mode (No DB)"
         st.caption(db_status)
 
     return language, camera_idx
@@ -213,16 +194,11 @@ def main():
         buf_c1, buf_c2 = st.columns(2)
         if buf_c1.button("🗑️ Clear words", use_container_width=True):
             st.session_state.word_buffer = []
+            st.session_state.candidate_buffer = []
             st.session_state.last_sentences = []
             st.rerun()
-        if buf_c2.button("✊ Translate now", use_container_width=True,
-                          help="Same as making a Fist gesture"):
-            if st.session_state.word_buffer:
-                st.session_state.last_sentences = llm.generate_sentences(
-                    st.session_state.word_buffer, language
-                )
-                st.session_state.word_buffer = []
-                st.rerun()
+        if buf_c2.button("✊ Translate now", use_container_width=True):
+            _trigger_translation(language)
 
     start = st.sidebar.checkbox("🟢 Start Camera", value=True, key="cam_on")
 
@@ -244,15 +220,12 @@ def main():
 
     if cap is None:
         gesture_ph.markdown(render_gesture_badge("ERROR"), unsafe_allow_html=True)
-        status_ph.markdown(
-            "<p class='status-err'>❌ Camera not found. Try changing the index in Settings.</p>",
-            unsafe_allow_html=True
-        )
+        status_ph.markdown("<p class='status-err'>❌ Camera not found.</p>", unsafe_allow_html=True)
         return
 
     was_finger_up  = False
-    max_vert       = 0.0
-    max_horiz      = 0.0
+    max_mar        = 0.0          # Tracks Mouth Aspect Ratio peak
+    best_feat      = None         # Stores the 11D array at peak opening
     gesture_locked = False   
     frame_count    = 0
 
@@ -260,10 +233,6 @@ def main():
         while st.session_state.get("cam_on", False):
             ret, frame = cap.read()
             if not ret:
-                status_ph.markdown(
-                    "<p class='status-err'>⚠ Camera read error — frame dropped</p>",
-                    unsafe_allow_html=True
-                )
                 time.sleep(0.05)
                 continue
 
@@ -273,7 +242,7 @@ def main():
             h, w  = frame.shape[:2]
 
             face_result, hand_result = tracker.process_frame(rgb)
-            lip    = tracker.extract_lip_features(face_result, w, h)
+            lip     = tracker.extract_lip_features(face_result, w, h)
             gesture = tracker.get_gesture(hand_result)
 
             mode        = "READY"
@@ -284,63 +253,61 @@ def main():
                 mode     = "TRAINING" if is_train else "LISTEN"
                 overlay_col = (0, 140, 255) if is_train else (0, 230, 120)
 
-                if lip.valid:
-                    max_vert  = max(max_vert,  lip.vert)
-                    max_horiz = max(max_horiz, lip.horiz)
+                # Capture the frame where the mouth is open the widest (MAR is index 8)
+                if lip.valid and lip.feat is not None:
+                    current_mar = lip.feat[8]
+                    if current_mar > max_mar:
+                        max_mar = current_mar
+                        best_feat = lip.feat.copy()
 
                 was_finger_up = True
                 gesture_locked = False   
 
             elif was_finger_up and not gesture.finger_up:
-                if max_vert > 5.0:       
-                    feats = (max_vert, max_horiz)
-
+                # Finger lowered -> Commit the word
+                if best_feat is not None and max_mar > 0.1: # Sanity check: mouth actually moved
+                    
                     if st.session_state.train_mode and st.session_state.pending_word:
                         word = st.session_state.pending_word
-                        st.session_state.knn.train(word, *feats, db=db)
-                        st.session_state.session_log.append(
-                            (time.time(), f"Trained (Cloud): {word} V={max_vert:.1f} H={max_horiz:.1f}")
-                        )
+                        st.session_state.knn.train(word, best_feat, db=db)
+                        st.session_state.session_log.append((time.time(), f"Trained 11D (Cloud): {word}"))
                         st.session_state.train_mode = False
 
                     else:
-                        predicted, conf = st.session_state.knn.predict(*feats)
+                        # Get Top 3 matches based on the 11D feature vector
+                        candidates = st.session_state.knn.predict_top_k(best_feat, k=3)
                         st.session_state.total_predictions += 1
-                        if predicted:
-                            st.session_state.word_buffer.append(predicted)
+                        
+                        if candidates:
+                            # Add highest confidence word to UI
+                            best_word = candidates[0][0]
+                            st.session_state.word_buffer.append(best_word)
+                            
+                            # Add ALL top matches to the LLM contextual buffer
+                            st.session_state.candidate_buffer.append([c[0] for c in candidates])
+                            
                             if len(st.session_state.word_buffer) > 8:
                                 st.session_state.word_buffer.pop(0)
-                            st.session_state.last_word       = predicted
-                            st.session_state.last_confidence = conf
+                                st.session_state.candidate_buffer.pop(0)
+                                
+                            st.session_state.last_word       = best_word
+                            st.session_state.last_confidence = candidates[0][1]
                             st.session_state.total_words    += 1
-                            st.session_state.session_log.append(
-                                (time.time(), f"Predicted: {predicted} ({conf:.0%})")
-                            )
 
-                max_vert  = 0.0
-                max_horiz = 0.0
+                max_mar   = 0.0
+                best_feat = None
                 was_finger_up = False
 
             elif gesture.fist and not gesture_locked:
-                # ── FIST → Translate ──────────────────────────────────────────
                 mode = "TRANSLATE"
                 if st.session_state.word_buffer:
                     gesture_locked = True
-                    st.toast(f"⏳ Sending '{', '.join(st.session_state.word_buffer)}' to Groq...", icon="🤖")
-                    
-                    # Call Groq
-                    sentences = llm.generate_sentences(st.session_state.word_buffer, language)
-                    
-                    st.session_state.last_sentences = sentences
-                    st.session_state.word_buffer    = []
-                    st.session_state.session_log.append(
-                        (time.time(), f"Translated → {language}: {sentences[0] if sentences else ''}")
-                    )
-                    st.toast("✅ Sentences generated!", icon="✨")
+                    _trigger_translation(language)
 
             elif not gesture.fist:
                 gesture_locked = False
 
+            # Drawing logic
             mode_labels = {
                 "READY":    "IDLE — raise finger to speak",
                 "LISTEN":   "☝  LISTENING…",
@@ -353,11 +320,12 @@ def main():
                 color=overlay_col,
             )
 
+            # Draw "OPEN" status bar based on MAR
             if lip.valid and gesture.finger_up:
-                bar_w = int(min(1.0, max_vert / 60) * 100)
+                bar_w = int(min(1.0, lip.feat[8] * 2) * 100) 
                 cv2.rectangle(annotated, (w-110, 10), (w-10, 28), (30,30,30), -1)
                 cv2.rectangle(annotated, (w-110, 10), (w-110+bar_w, 28), overlay_col, -1)
-                cv2.putText(annotated, "OPEN", (w-110, 42),
+                cv2.putText(annotated, "MAR", (w-110, 42),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.4, overlay_col, 1, cv2.LINE_AA)
 
             gesture_ph.markdown(render_gesture_badge(mode), unsafe_allow_html=True)
@@ -368,6 +336,23 @@ def main():
         if cap is not None:
             cap.release()
         st.session_state.camera_cap = None
+
+
+def _trigger_translation(language):
+    """Helper to send the Top-K options to Groq for contextual translation."""
+    if not st.session_state.candidate_buffer:
+        return
+        
+    st.toast(f"⏳ Sending '{', '.join(st.session_state.word_buffer)}' to Groq...", icon="🤖")
+    
+    # Flatten candidates so Groq knows the options (e.g., ["time or dime", "bat or pat"])
+    flat_candidates = [" or ".join(cands) for cands in st.session_state.candidate_buffer]
+    sentences = llm.generate_sentences(flat_candidates, language)
+    
+    st.session_state.last_sentences = sentences
+    st.session_state.word_buffer    = []
+    st.session_state.candidate_buffer = []
+    st.toast("✅ Sentences generated!", icon="✨")
 
 
 def _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph):
@@ -425,7 +410,6 @@ def _refresh_output(words_ph, suggestions_ph, stats_ph, conf_ph, status_ph):
             f"<p class='status-ok'>✓ System ready · {mem} word(s) in memory · ☝ to speak · ✊ to translate</p>",
             unsafe_allow_html=True
         )
-
 
 if __name__ == "__main__":
     main()

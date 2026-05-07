@@ -1,13 +1,13 @@
 """
 core/lip_features.py
-Rich lip feature extraction — replaces the 2-number (vert, horiz) approach.
+Rich lip feature extraction for Advanced KNN.
 
 What we extract per frame:
-  - 6 normalized scalar features  (shape descriptors)
+  - 11 normalized scalar features (shape descriptors + advanced metrics)
   - 20-point inner lip contour    (for shape similarity)
   - Normalized by FACE WIDTH      (handles distance to camera)
 
-Feature vector per frame (8 values, all in [0,1] range):
+Feature vector per frame (11 values):
   [0] vert_ratio      vertical opening / face_width
   [1] horiz_ratio     horizontal width  / face_width
   [2] aspect_ratio    vert / horiz  (lip "roundness")
@@ -16,9 +16,9 @@ Feature vector per frame (8 values, all in [0,1] range):
   [5] upper_curl      upper lip curvature (how much it rises)
   [6] lower_curl      lower lip curvature
   [7] area_ratio      rough lip opening area / face_width²
-
-A "word sample" = sequence of these 8-D vectors over the utterance duration.
-DTW then compares sequences instead of single peaks.
+  [8] mar             Mouth Aspect Ratio (robust openness metric)
+  [9] jaw_drop        Nose to Chin distance / face_width
+  [10] teeth_vis      Inner lip vertical distance / face_width
 """
 import math
 import numpy as np
@@ -42,11 +42,19 @@ LIP_TOP_R     = 312   # upper lip right
 LIP_BOT_L     = 87    # lower lip left
 LIP_BOT_R     = 317   # lower lip right
 
+# Advanced Metric Points
+NOSE_TIP      = 1
+CHIN          = 152
+INNER_TOP_L   = 81
+INNER_BOT_L   = 178
+INNER_TOP_R   = 311
+INNER_BOT_R   = 310
+
 # Face width reference (outer eye corners)
 EYE_LEFT_OUT  = 33
 EYE_RIGHT_OUT = 263
 
-FEATURE_DIM = 8   # size of one frame's feature vector
+FEATURE_DIM = 11   # size of one frame's feature vector
 
 
 def _pt(lm, idx, w, h):
@@ -60,7 +68,7 @@ def extract_frame_features(
     frame_h: int,
 ) -> Optional[np.ndarray]:
     """
-    Extract an 8-D feature vector from one frame.
+    Extract an 11-D feature vector from one frame.
     Returns None if no face detected.
     """
     if not face_result or not face_result.face_landmarks:
@@ -85,8 +93,13 @@ def extract_frame_features(
     blx, bly = _pt(lm, LIP_BOT_L,  frame_w, frame_h)
     brx, bry = _pt(lm, LIP_BOT_R,  frame_w, frame_h)
 
-    mid_x = (lx + rx) / 2
-    mid_y = (lx + rx) / 2  # horizontal midline
+    # ── Advanced Metric Points ────────────────────────────────────────────────
+    nx, ny         = _pt(lm, NOSE_TIP,    frame_w, frame_h)
+    cx, cy         = _pt(lm, CHIN,        frame_w, frame_h)
+    i_tl_x, i_tl_y = _pt(lm, INNER_TOP_L, frame_w, frame_h)
+    i_bl_x, i_bl_y = _pt(lm, INNER_BOT_L, frame_w, frame_h)
+    i_tr_x, i_tr_y = _pt(lm, INNER_TOP_R, frame_w, frame_h)
+    i_br_x, i_br_y = _pt(lm, INNER_BOT_R, frame_w, frame_h)
 
     # ── Feature computation ───────────────────────────────────────────────────
     vert  = math.hypot(tx - bx, ty - by)
@@ -103,30 +116,42 @@ def extract_frame_features(
 
     # 3: lip corners relative to face centre
     face_cx = (el_x + er_x) / 2
-    f3 = abs(lx - face_cx) / face_w   # left corner pull
-    f4 = abs(rx - face_cx) / face_w   # right corner pull
+    f3 = abs(lx - face_cx) / face_w   
+    f4 = abs(rx - face_cx) / face_w   
 
     # 5: upper lip curl — how much mid-upper rises vs corners
     upper_mid_y  = ty
     upper_side_y = (tly + try_) / 2
-    f5 = (upper_side_y - upper_mid_y) / (face_w + 1e-6)   # +ve = M-shape
+    f5 = (upper_side_y - upper_mid_y) / (face_w + 1e-6)   
 
     # 6: lower lip curl
     lower_mid_y  = by
     lower_side_y = (bly + bry) / 2
-    f6 = (lower_mid_y - lower_side_y) / (face_w + 1e-6)   # +ve = U-shape
+    f6 = (lower_mid_y - lower_side_y) / (face_w + 1e-6)   
 
     # 7: area proxy (vert × horiz ellipse area, normalised)
     f7 = (math.pi * vert * horiz / 4) / (face_w ** 2 + 1e-6)
 
-    feat = np.array([f0, f1, f2, f3, f4, f5, f6, f7], dtype=np.float32)
+    # 8: MAR (Mouth Aspect Ratio) - Standard robust openness metric
+    d1 = math.hypot(i_tl_x - i_bl_x, i_tl_y - i_bl_y)
+    d2 = math.hypot(tx - bx, ty - by) 
+    d3 = math.hypot(i_tr_x - i_br_x, i_tr_y - i_br_y)
+    f8 = (d1 + d2 + d3) / (3.0 * horiz + 1e-6)
+
+    # 9: Jaw Drop (Nose to Chin normalized by face width)
+    jaw_dist = math.hypot(nx - cx, ny - cy)
+    f9 = jaw_dist / (face_w + 1e-6)
+
+    # 10: Teeth Visibility / Inner Openness
+    f10 = d2 / (face_w + 1e-6)
+
+    feat = np.array([f0, f1, f2, f3, f4, f5, f6, f7, f8, f9, f10], dtype=np.float32)
     return feat
 
 
 # ── Contour extraction (for visualisation) ────────────────────────────────────
 
 def extract_lip_contour(face_result, frame_w, frame_h) -> Optional[np.ndarray]:
-    """Return (N,2) array of inner lip pixel coords, or None."""
     if not face_result or not face_result.face_landmarks:
         return None
     lm = face_result.face_landmarks[0]
